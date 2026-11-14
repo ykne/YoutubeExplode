@@ -84,8 +84,30 @@ public class StreamClient(HttpClient http)
         return contentLength;
     }
 
+    /// <summary>
+    /// Checks that the stream can actually be downloaded (its last bytes are reachable).
+    /// </summary>
+    public async ValueTask<bool> IsAvailableAsync(
+        IStreamInfo streamInfo,
+        CancellationToken cancellationToken = default
+    )
+    {
+        var size = streamInfo.Size.Bytes;
+        if (size < 2)
+            return false;
+
+        using var response = await http.GetAsync(
+            MediaStream.GetSegmentUrl(streamInfo.Url, size - 2, size - 1),
+            HttpCompletionOption.ResponseHeadersRead,
+            cancellationToken
+        );
+
+        return response.IsSuccessStatusCode;
+    }
+
     private async ValueTask<IReadOnlyList<IStreamInfo>> GetStreamInfosAsync(
         IEnumerable<IStreamData> streamDatas,
+        bool validateStreams,
         CancellationToken cancellationToken = default
     )
     {
@@ -134,11 +156,12 @@ public class StreamClient(HttpClient http)
                     );
                 }
 
-                var contentLength = await TryGetContentLengthAsync(
-                    streamData,
-                    url,
-                    innerCancellationToken
-                );
+                // Validating a stream costs up to two requests, so callers that only need a few
+                // of the streams can skip it and check the ones they pick with IsAvailableAsync.
+                var contentLength =
+                    !validateStreams && streamData.ContentLength is not null
+                        ? streamData.ContentLength
+                        : await TryGetContentLengthAsync(streamData, url, innerCancellationToken);
 
                 if (contentLength is null)
                     return;
@@ -239,6 +262,7 @@ public class StreamClient(HttpClient http)
     private async ValueTask<IReadOnlyList<IStreamInfo>> GetStreamInfosAsync(
         VideoId videoId,
         PlayerResponse playerResponse,
+        bool validateStreams,
         CancellationToken cancellationToken = default
     )
     {
@@ -262,7 +286,9 @@ public class StreamClient(HttpClient http)
         }
 
         // Extract streams from the player response
-        streamInfos.AddRange(await GetStreamInfosAsync(playerResponse.Streams, cancellationToken));
+        streamInfos.AddRange(
+            await GetStreamInfosAsync(playerResponse.Streams, validateStreams, cancellationToken)
+        );
 
         // Extract streams from the DASH manifest
         if (!string.IsNullOrWhiteSpace(playerResponse.DashManifestUrl))
@@ -275,7 +301,11 @@ public class StreamClient(HttpClient http)
                 );
 
                 streamInfos.AddRange(
-                    await GetStreamInfosAsync(dashManifest.Streams, cancellationToken)
+                    await GetStreamInfosAsync(
+                        dashManifest.Streams,
+                        validateStreams,
+                        cancellationToken
+                    )
                 );
             }
             // Some DASH manifest URLs return 404 for whatever reason
@@ -296,6 +326,7 @@ public class StreamClient(HttpClient http)
 
     private async ValueTask<IReadOnlyList<IStreamInfo>> GetStreamInfosAsync(
         VideoId videoId,
+        bool validateStreams,
         CancellationToken cancellationToken = default
     )
     {
@@ -307,7 +338,12 @@ public class StreamClient(HttpClient http)
                 cancellationToken
             );
 
-            return await GetStreamInfosAsync(videoId, playerResponse, cancellationToken);
+            return await GetStreamInfosAsync(
+                videoId,
+                playerResponse,
+                validateStreams,
+                cancellationToken
+            );
         }
         // Retry with deciphering
         catch (VideoUnplayableException ex)
@@ -323,15 +359,31 @@ public class StreamClient(HttpClient http)
                 cancellationToken
             );
 
-            return await GetStreamInfosAsync(videoId, playerResponse, cancellationToken);
+            return await GetStreamInfosAsync(
+                videoId,
+                playerResponse,
+                validateStreams,
+                cancellationToken
+            );
         }
     }
 
     /// <summary>
     /// Gets the manifest that lists available streams for the specified video.
     /// </summary>
+    public ValueTask<StreamManifest> GetManifestAsync(
+        VideoId videoId,
+        CancellationToken cancellationToken = default
+    ) => GetManifestAsync(videoId, true, cancellationToken);
+
+    /// <summary>
+    /// Gets the manifest that lists available streams for the specified video.
+    /// When <paramref name="validateStreams" /> is false, streams are not probed with extra requests
+    /// (much faster); check the streams you pick with <see cref="IsAvailableAsync" />.
+    /// </summary>
     public async ValueTask<StreamManifest> GetManifestAsync(
         VideoId videoId,
+        bool validateStreams,
         CancellationToken cancellationToken = default
     )
     {
@@ -339,7 +391,9 @@ public class StreamClient(HttpClient http)
         {
             try
             {
-                return new StreamManifest(await GetStreamInfosAsync(videoId, cancellationToken));
+                return new StreamManifest(
+                    await GetStreamInfosAsync(videoId, validateStreams, cancellationToken)
+                );
             }
             // Retry on connectivity issues
             catch (Exception ex)
